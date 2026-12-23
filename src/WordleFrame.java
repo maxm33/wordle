@@ -28,6 +28,9 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import javax.swing.BorderFactory;
@@ -42,6 +45,7 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JPasswordField;
 import javax.swing.JScrollPane;
+import javax.swing.SwingUtilities;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingConstants;
@@ -79,6 +83,7 @@ public class WordleFrame extends JFrame {
     private Properties properties;
     private Socket socket;
     private GameProtocol.Client protocol;
+    private ScheduledExecutorService connectionMonitor;
     private MulticastSocket multicastSocket;
     private NotificationReceiver notificationReceiver;
     private String username;
@@ -88,9 +93,10 @@ public class WordleFrame extends JFrame {
     private int row;
     private boolean loggedIn;
     private boolean busy;
-    private boolean connected;
+    private volatile boolean connected;
     private boolean gameFinished;
     private boolean canShareWin;
+    private boolean serverErrorDialogShowing;
     private volatile boolean closing;
 
     public WordleFrame() {
@@ -123,6 +129,7 @@ public class WordleFrame extends JFrame {
             return null;
         }, ignored -> {
             connected = true;
+            startConnectionMonitor();
             authStatus.setText("Log in or register to play.");
             updateControls();
         });
@@ -626,14 +633,53 @@ public class WordleFrame extends JFrame {
         loggedIn = false;
         connected = false;
         Socket clientSocket;
+        ScheduledExecutorService monitor;
         synchronized (networkLock) {
             protocol = null;
             clientSocket = socket;
             socket = null;
+            monitor = connectionMonitor;
+            connectionMonitor = null;
         }
+        if (monitor != null)
+            monitor.shutdownNow();
         closeMulticast();
         if (clientSocket != null && !clientSocket.isClosed())
             clientSocket.close();
+    }
+
+    private void startConnectionMonitor() {
+        synchronized (networkLock) {
+            if (closing || protocol == null || connectionMonitor != null)
+                return;
+            connectionMonitor = Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "wordle-server-connection-monitor");
+                thread.setDaemon(true);
+                return thread;
+            });
+            connectionMonitor.scheduleWithFixedDelay(
+                    this::checkServerConnection, 5, 5, TimeUnit.SECONDS);
+        }
+    }
+
+    private void checkServerConnection() {
+        if (!connected || closing)
+            return;
+        GameProtocol.Client activeProtocol;
+        synchronized (networkLock) {
+            activeProtocol = protocol;
+        }
+        if (activeProtocol == null)
+            return;
+        try {
+            activeProtocol.call("ping", GameProtocol.params());
+        } catch (IOException exception) {
+            SwingUtilities.invokeLater(() -> {
+                if (isServerConnectionFailure(connected, exception)) {
+                    showRequestError(exception);
+                }
+            });
+        }
     }
 
     private void closeMulticast() {
@@ -673,6 +719,7 @@ public class WordleFrame extends JFrame {
     private void openConnection() throws IOException {
         Socket newSocket = new Socket(properties.getProperty("address"),
                 Integer.parseInt(properties.getProperty("port")));
+        newSocket.setSoTimeout(10000);
         GameProtocol.Client newProtocol = new GameProtocol.Client(newSocket.getInputStream(),
                 newSocket.getOutputStream());
         synchronized (networkLock) {
@@ -741,11 +788,28 @@ public class WordleFrame extends JFrame {
 
     private void showRequestError(Throwable error) {
         String detail = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+        boolean closeAfterAcknowledgement = isServerConnectionFailure(connected, error);
+        if (closeAfterAcknowledgement && serverErrorDialogShowing)
+            return;
+        if (closeAfterAcknowledgement)
+            serverErrorDialogShowing = true;
+        if (closeAfterAcknowledgement)
+            System.err.println("Server connection failed: " + detail);
         authStatus.setText(detail);
         gameStatus.setText(detail);
         if (!loggedIn)
             showCard("login");
         JOptionPane.showMessageDialog(this, detail, "Error", JOptionPane.ERROR_MESSAGE);
+        if (closeAfterAcknowledgement)
+            closeApplication();
+    }
+
+    static boolean isServerConnectionFailure(boolean connected, Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.net.ConnectException)
+                return true;
+        }
+        return connected && error instanceof IOException && !(error instanceof GameProtocol.RpcException);
     }
 
     private void updateControls() {

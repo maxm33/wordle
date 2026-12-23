@@ -71,7 +71,6 @@ public class Server {
     ) {
       server.setSoTimeout(timeoutAccept); // timeout accept()
       threadpool = Executors.newCachedThreadPool();
-      TemporaryList tempList = new TemporaryList();
       AccountList accountList;
 
       // restore all accounts data, if any
@@ -80,13 +79,17 @@ public class Server {
 
       // starting the user input reader
       AtomicBoolean guard = new AtomicBoolean(true);
-      InputReader inputReader = new InputReader(accountList, tempList, guard);
+      InputReader inputReader = new InputReader(accountList, guard);
+      System.out.println("Server is running...\n");
+      System.out.println("Available commands:");
+      System.out.println("  savestate - Save account data.");
+      System.out.println("  printlist [-word] - Print account state; Option -word includes assigned words.");
+      System.out.println("  shutdown  - Stop the server after y/n confirmation.\n");
       inputReader.start();
 
       // to manage the connection with threads in pool
       Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
       Set<String> activeClientIds = ConcurrentHashMap.newKeySet();
-      System.out.println("Server is running...");
       while (guard.get()) {
         try {
           Socket socket = server.accept(); // waiting new players to connect
@@ -94,9 +97,9 @@ public class Server {
           activeSockets.add(socket);
           threadpool.execute(() -> {
             try (Socket client = socket) {
-            new GameManager(client, clientId, prop, tempList, accountList).run();
+              new GameManager(client, clientId, prop, accountList).run();
             } catch (IOException exception) {
-            System.err.println("Could not close client " + clientId + ": " + exception.getMessage());
+              System.err.println("Could not close client " + clientId + ": " + exception.getMessage());
             } finally {
               activeSockets.remove(socket);
               activeClientIds.remove(clientId);

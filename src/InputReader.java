@@ -9,12 +9,10 @@ public class InputReader extends Thread {
     private final File file = new File("files/database.json");
     private final BufferedReader stdin = Server.stdin;
     private final AccountList alist;
-    private final TemporaryList tlist;
     private final AtomicBoolean guard;
 
-    public InputReader(AccountList alist, TemporaryList tlist, AtomicBoolean guard) {
+    public InputReader(AccountList alist, AtomicBoolean guard) {
         this.alist = alist;
-        this.tlist = tlist;
         this.guard = guard;
     }
 
@@ -54,8 +52,10 @@ public class InputReader extends Thread {
                             System.out.println("Aborted.");
                     }
                     case "printlist" -> {
-                        tlist.print();
                         alist.print();
+                    }
+                    case "printlist -word" -> {
+                        alist.print(true);
                     }
                     default -> System.err.println("ERROR - Invalid action.");
                 }

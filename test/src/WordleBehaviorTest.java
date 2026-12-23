@@ -45,6 +45,8 @@ public final class WordleBehaviorTest {
     public static void main(String[] args) throws Exception {
         clientIdsAreSixCharactersAndUniqueWhileActive();
         System.out.println("PASS client ID format and active uniqueness");
+        requestFailuresDistinguishServerDisconnects();
+        System.out.println("PASS server disconnect request classification");
         headerIconsContainRenderedPixels();
         System.out.println("PASS Font Awesome icons are rasterized");
         jsonRpcGameFlowPreservesFeedbackAndScores();
@@ -57,6 +59,8 @@ public final class WordleBehaviorTest {
         System.out.println("PASS bounded protocol lines");
         accountJsonFieldNamesRemainCompatible();
         System.out.println("PASS account JSON compatibility");
+        printlistOnlyShowsWordsWhenRequested();
+        System.out.println("PASS optional assigned-word listing");
         accountStateSavesWithoutChangingItsFormat();
         System.out.println("PASS atomic account persistence");
         emptyAccountDatabaseLoadsAsEmpty();
@@ -97,14 +101,24 @@ public final class WordleBehaviorTest {
         assertEquals(100, activeClientIds.size(), "unique active client IDs");
     }
 
+    private static void requestFailuresDistinguishServerDisconnects() {
+        assertEquals(true, WordleFrame.isServerConnectionFailure(true,
+                new java.io.IOException("Server disconnected.")), "transport failure closes active client");
+        assertEquals(false, WordleFrame.isServerConnectionFailure(true,
+                new GameProtocol.RpcException(-32000, "Invalid guess.")), "server response keeps client open");
+        assertEquals(false, WordleFrame.isServerConnectionFailure(false,
+                new java.io.IOException("Configuration failed.")), "configuration failure remains visible");
+        assertEquals(true, WordleFrame.isServerConnectionFailure(false,
+                new java.net.ConnectException("Connection refused.")), "connection refusal closes client");
+    }
+
     private static void jsonRpcGameFlowPreservesFeedbackAndScores() throws Exception {
         Path dictionary = Files.createTempFile("wordle-private-dictionary", ".txt");
         Files.writeString(dictionary, "crane\n", StandardCharsets.UTF_8);
         AccountList accounts = new AccountList();
         accounts.add(new Account("test-user", "test-password"));
-        TemporaryList sessions = new TemporaryList();
-        sessions.login("test-user", 6, "cigar");
-        sessions.logout("test-user");
+        accounts.login("test-user", 6, "cigar");
+        accounts.logout("test-user");
         Properties properties = new Properties();
         properties.setProperty("guessLimit", "6");
         properties.setProperty("dictionary", dictionary.toString());
@@ -126,12 +140,14 @@ public final class WordleBehaviorTest {
             receiver.setSoTimeout(5000);
             Socket client = new Socket(InetAddress.getLoopbackAddress(), listener.getLocalPort());
             Socket server = listener.accept();
-            handlers.submit(() -> runGameManager(server, "game-client", properties, sessions, accounts));
+            handlers.submit(() -> runGameManager(server, "game-client", properties, accounts));
 
             try (Socket clientSocket = client) {
                 clientSocket.setSoTimeout(5000);
                 TestRpcClient protocol = new TestRpcClient(clientSocket);
                 assertJsonRpcEnvelopeErrors(protocol);
+                assertEquals(true, protocol.call("ping", new JsonObject()).get("success").getAsBoolean(),
+                        "ping before login");
 
                 JsonObject newAccount = protocol.call("register", credentials("new-user", "new-password"));
                 assertEquals(true, newAccount.get("success").getAsBoolean(), "registration result");
@@ -142,6 +158,8 @@ public final class WordleBehaviorTest {
                 JsonObject login = protocol.call("login", credentials("test-user", "test-password"));
                 assertEquals("Signed in.", login.get("message").getAsString(), "login response");
                 assertEquals(true, login.get("success").getAsBoolean(), "login state");
+                assertEquals(true, protocol.call("ping", new JsonObject()).get("success").getAsBoolean(),
+                        "ping after login");
 
                 try {
                     protocol.call("guess", params("word", "too-long"));
@@ -228,11 +246,10 @@ public final class WordleBehaviorTest {
     private static void clientDisconnectClearsLoginState() throws Exception {
         String username = "disconnect-user";
         String clientId = "a1B2c3";
-        TemporaryList sessions = new TemporaryList();
-        sessions.login(username, 6, "crane");
-        sessions.logout(username);
         AccountList accounts = new AccountList();
         accounts.add(new Account(username, "password"));
+        accounts.login(username, 6, "crane");
+        accounts.logout(username);
         InetAddress multicastAddress = InetAddress.getByName("239.255.42.99");
         int multicastPort;
         try (DatagramSocket probe = new DatagramSocket(0)) {
@@ -253,12 +270,12 @@ public final class WordleBehaviorTest {
                 Socket client = new Socket(InetAddress.getLoopbackAddress(), listener.getLocalPort());
                 Socket server = listener.accept();
                 Future<?> handler = handlers.submit(
-                        () -> runGameManager(server, clientId, properties, sessions, accounts));
+                        () -> runGameManager(server, clientId, properties, accounts));
                 try (Socket clientSocket = client) {
                     new TestRpcClient(clientSocket).call("login", credentials(username, "password"));
                 }
                 handler.get(5, TimeUnit.SECONDS);
-                assertEquals(false, sessions.logout(username), "server clears login after client disconnects");
+                assertEquals(false, accounts.logout(username), "server clears login after client disconnects");
             } finally {
                 handlers.shutdownNow();
                 handlers.awaitTermination(5, TimeUnit.SECONDS);
@@ -313,8 +330,7 @@ public final class WordleBehaviorTest {
                 client.setSoTimeout(5000);
                 Future<?> handler = handlers.submit(() -> {
                     try (Socket accepted = server) {
-                        runGameManager(accepted, "bounded-client", properties,
-                                new TemporaryList(), new AccountList());
+                        runGameManager(accepted, "bounded-client", properties, new AccountList());
                     } catch (java.io.IOException exception) {
                         throw new RuntimeException(exception);
                     }
@@ -380,6 +396,10 @@ public final class WordleBehaviorTest {
         Account account = new Account("sample-user", "sample-password");
         account.numberOfMatches = 4;
         account.numberOfWins = 3;
+        AccountList accounts = new AccountList();
+        accounts.add(account);
+        assertEquals(true, accounts.login("sample-user", 6, "crane"), "initialize transient game state");
+        accounts.recordGuess("sample-user");
         JsonObject json = JsonParser.parseString(GSON.toJson(account)).getAsJsonObject();
         Set<String> expectedFields = new HashSet<>(Arrays.asList(
                 "username", "password", "currentWinStreak", "maxWinStreak",
@@ -387,6 +407,28 @@ public final class WordleBehaviorTest {
         assertEquals(expectedFields, json.keySet(), "persisted account fields");
         assertEquals("sample-user", json.get("username").getAsString(), "persisted username");
         assertEquals("sample-password", json.get("password").getAsString(), "persisted password field");
+    }
+
+    private static void printlistOnlyShowsWordsWhenRequested() throws Exception {
+        AccountList accounts = new AccountList();
+        accounts.add(new Account("sample-user", "password"));
+        accounts.login("sample-user", 6, "cigar");
+
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        PrintStream originalOutput = System.out;
+        try (PrintStream capturedOutput = new PrintStream(output, true, StandardCharsets.UTF_8)) {
+            System.setOut(capturedOutput);
+            accounts.print();
+            String hiddenWordOutput = output.toString(StandardCharsets.UTF_8);
+            assertEquals(false, hiddenWordOutput.contains("cigar"), "default listing hides assigned word");
+
+            output.reset();
+            accounts.print(true);
+            assertEquals(true, output.toString(StandardCharsets.UTF_8).contains("word: cigar"),
+                    "word listing includes assigned word");
+        } finally {
+            System.setOut(originalOutput);
+        }
     }
 
     private static void concurrentRegistrationCannotDuplicateAccounts() throws Exception {
@@ -453,46 +495,51 @@ public final class WordleBehaviorTest {
     }
 
     private static void newGamesOnlyResetTheRequestingPlayer() {
-        TemporaryList sessions = new TemporaryList();
-        sessions.login("first-player", 6, "cigar");
-        sessions.login("second-player", 6, "stare");
-        sessions.recordGuess("first-player");
-        sessions.recordGuess("second-player");
+        AccountList accounts = new AccountList();
+        accounts.add(new Account("first-player", "password"));
+        accounts.add(new Account("second-player", "password"));
+        accounts.login("first-player", 6, "cigar");
+        accounts.login("second-player", 6, "stare");
+        accounts.recordGuess("first-player");
+        accounts.recordGuess("second-player");
 
-        assertEquals(true, sessions.startNewGame("first-player", 6, "crane"),
+        assertEquals(true, accounts.startNewGame("first-player", 6, "crane"),
                 "start requesting player's new game");
-        assertEquals(6, sessions.getGuesses("first-player"), "requesting player's guesses");
-        assertEquals(5, sessions.getGuesses("second-player"), "other player's guesses");
-        assertEquals("crane", sessions.getWord("first-player"), "requesting player's answer");
-        assertEquals("stare", sessions.getWord("second-player"), "other player's answer");
+        assertEquals(6, accounts.getGuesses("first-player"), "requesting player's guesses");
+        assertEquals(5, accounts.getGuesses("second-player"), "other player's guesses");
+        assertEquals("crane", accounts.getWord("first-player"), "requesting player's answer");
+        assertEquals("stare", accounts.getWord("second-player"), "other player's answer");
 
-        sessions.logout("second-player");
-        assertEquals(false, sessions.startNewGame("second-player", 6, "cigar"),
+        accounts.logout("second-player");
+        assertEquals(false, accounts.startNewGame("second-player", 6, "cigar"),
                 "reject refresh for a logged-out player");
-        assertEquals(true, sessions.login("second-player", 6, "ignored"),
+        assertEquals(true, accounts.login("second-player", 6, null),
                 "restore logged-out session");
-        assertEquals("stare", sessions.getWord("second-player"), "preserve logged-out game");
+        assertEquals("stare", accounts.getWord("second-player"), "preserve logged-out game");
+        assertEquals(false, accounts.login("second-player", 6, null),
+                "reject duplicate login for an active account");
     }
 
     private static void gameResultsRequireServerRecordedGuessState() {
-        TemporaryList sessions = new TemporaryList();
-        sessions.login("game-user", 2, "cigar");
+        AccountList accounts = new AccountList();
+        accounts.add(new Account("game-user", "password"));
+        accounts.login("game-user", 2, "cigar");
 
-        assertEquals(false, sessions.onWinning("game-user"), "reject unearned win");
-        assertEquals(false, sessions.onLosing("game-user"), "reject early loss");
-        assertEquals(true, sessions.recordGuess("game-user"), "record first guess");
-        assertEquals(true, sessions.markWinPending("game-user"), "mark winning guess pending");
-        assertEquals(true, sessions.onWinning("game-user"), "confirm recorded win");
-        assertEquals(false, sessions.onWinning("game-user"), "reject duplicate win");
-        assertEquals(false, sessions.recordGuess("game-user"), "reject guess after result");
+        assertEquals(false, accounts.onWinning("game-user"), "reject unearned win");
+        assertEquals(false, accounts.recordLoss("game-user"), "reject early loss");
+        assertEquals(true, accounts.recordGuess("game-user"), "record first guess");
+        assertEquals(true, accounts.markWinPending("game-user"), "mark winning guess pending");
+        assertEquals(true, accounts.onWinning("game-user"), "confirm recorded win");
+        assertEquals(false, accounts.onWinning("game-user"), "reject duplicate win");
+        assertEquals(false, accounts.recordGuess("game-user"), "reject guess after result");
 
-        assertEquals(true, sessions.startNewGame("game-user", 2, "crane"),
+        assertEquals(true, accounts.startNewGame("game-user", 2, "crane"),
                 "reset game after a recorded win");
-        assertEquals(true, sessions.recordGuess("game-user"), "record loss-path guess");
-        assertEquals(false, sessions.onLosing("game-user"), "reject loss before limit");
-        assertEquals(true, sessions.recordGuess("game-user"), "record final guess");
-        assertEquals(true, sessions.onLosing("game-user"), "confirm exhausted guesses");
-        assertEquals(false, sessions.onLosing("game-user"), "reject duplicate loss");
+        assertEquals(true, accounts.recordGuess("game-user"), "record loss-path guess");
+        assertEquals(false, accounts.recordLoss("game-user"), "reject loss before limit");
+        assertEquals(true, accounts.recordGuess("game-user"), "record final guess");
+        assertEquals(true, accounts.recordLoss("game-user"), "confirm exhausted guesses");
+        assertEquals(false, accounts.recordLoss("game-user"), "reject duplicate loss");
     }
 
     private static void assertEquals(Object expected, Object actual, String description) {
@@ -502,9 +549,9 @@ public final class WordleBehaviorTest {
     }
 
     private static void runGameManager(Socket socket, String clientId, Properties properties,
-            TemporaryList sessions, AccountList accounts) {
+            AccountList accounts) {
         try {
-            new GameManager(socket, clientId, properties, sessions, accounts).run();
+            new GameManager(socket, clientId, properties, accounts).run();
         } catch (java.io.IOException exception) {
             throw new RuntimeException(exception);
         }

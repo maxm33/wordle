@@ -22,17 +22,15 @@ public class GameManager implements Runnable {
     private final BufferedReader fromClient;
     private final PrintWriter toClient;
     private final AccountList accountList;
-    private final TemporaryList tempList;
     private final Properties prop;
     private final String clientId;
 
     private String username;
     private boolean isLogged;
 
-    public GameManager(Socket socket, String clientId, Properties properties, TemporaryList tempList,
-            AccountList accountList) throws IOException {
+    public GameManager(Socket socket, String clientId, Properties properties, AccountList accountList)
+            throws IOException {
         this.prop = properties;
-        this.tempList = tempList;
         this.accountList = accountList;
         this.clientId = clientId;
         fromClient = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
@@ -119,7 +117,7 @@ public class GameManager implements Runnable {
                 System.err.println("Client " + clientId + " request failed: " + exception.getMessage());
         } finally {
             if (isLogged) {
-                tempList.logout(username);
+                accountList.logout(username);
                 isLogged = false;
             }
         }
@@ -128,6 +126,8 @@ public class GameManager implements Runnable {
     private JsonObject dispatchAuthentication(GameProtocol.Request request, int guessLimit)
             throws IOException, GameProtocol.RpcException {
         switch (request.method) {
+            case "ping":
+                return successResult();
             case "register": {
                 String name = GameProtocol.requireString(request.params, "username");
                 String password = GameProtocol.requireString(request.params, "password");
@@ -153,10 +153,10 @@ public class GameManager implements Runnable {
                     result.addProperty("message", "Incorrect username or password.");
                     return result;
                 }
-                String word = tempList.getIndex(name) == -1
+                String word = accountList.getWord(name) == null
                         ? Server.generateWord(prop.getProperty("dictionary"))
                         : null;
-                if (!tempList.login(name, guessLimit, word)) {
+                if (!accountList.login(name, guessLimit, word)) {
                     result.addProperty("success", false);
                     result.addProperty("message", "This account is already logged in.");
                     return result;
@@ -176,28 +176,30 @@ public class GameManager implements Runnable {
             MulticastSocket multicastSocket, InetAddress multicastAddress, int portMulticast)
             throws IOException, GameProtocol.RpcException {
         switch (request.method) {
+            case "ping":
+                return successResult();
             case "guess": {
                 String guess = GameProtocol.requireString(request.params, "word");
-                String word = tempList.getWord(username);
+                String word = accountList.getWord(username);
                 if (word == null)
                     throw new GameProtocol.RpcException(-32000, "No active game. Start a new game.");
                 if (guess.length() != word.length() || !guess.matches("[a-zA-Z]+"))
                     throw new GameProtocol.RpcException(-32000, "Guess must contain five letters (A-Z).");
-                if (!tempList.recordGuess(username))
+                if (!accountList.recordGuess(username))
                     throw new GameProtocol.RpcException(-32000, "No guesses remain. Start a new game.");
                 guess = guess.toLowerCase(Locale.ROOT);
                 String feedback = WordleScorer.feedback(word, guess);
                 boolean won = word.equals(guess);
-                if (won && !tempList.markWinPending(username))
+                if (won && !accountList.markWinPending(username))
                     throw new GameProtocol.RpcException(-32000, "Could not save the winning guess.");
-                int guessesRemaining = tempList.getGuesses(username);
+                int guessesRemaining = accountList.getGuesses(username);
                 if (won) {
                     int tries = guessLimit - guessesRemaining;
-                    if (!tempList.onWinning(username))
+                    if (!accountList.onWinning(username))
                         throw new GameProtocol.RpcException(-32000, "Could not record the win.");
                     accountList.onWinning(username, tries);
                 } else if (guessesRemaining == 0) {
-                    if (!tempList.onLosing(username))
+                    if (!accountList.recordLoss(username))
                         throw new GameProtocol.RpcException(-32000, "Could not record the loss.");
                     accountList.onLosing(username);
                 }
@@ -211,7 +213,7 @@ public class GameManager implements Runnable {
                 return gameInfo();
             case "refresh": {
                 String word = Server.generateWord(prop.getProperty("dictionary"));
-                if (!tempList.startNewGame(username, guessLimit, word))
+                if (!accountList.startNewGame(username, guessLimit, word))
                     throw new GameProtocol.RpcException(-32000, "Could not start a new game.");
                 return gameInfo();
             }
@@ -229,10 +231,10 @@ public class GameManager implements Runnable {
                 return result;
             }
             case "share": {
-                if (!tempList.hasGuessed(username))
+                if (!accountList.hasGuessed(username))
                     throw new GameProtocol.RpcException(-32000, "You can share only after a win.");
-                int attempts = guessLimit - tempList.getGuesses(username);
-                String notification = username + " solved '" + tempList.getWord(username)
+                int attempts = guessLimit - accountList.getGuesses(username);
+                String notification = username + " solved '" + accountList.getWord(username)
                         + "' in " + attempts + " guesses.";
                 byte[] payload = notification.getBytes(StandardCharsets.UTF_8);
                 DatagramPacket packet = new DatagramPacket(payload, payload.length, multicastAddress,
@@ -241,7 +243,7 @@ public class GameManager implements Runnable {
                 return successResult();
             }
             case "logout": {
-                if (!tempList.logout(username))
+                if (!accountList.logout(username))
                     throw new GameProtocol.RpcException(-32000, "You are not logged in.");
                 isLogged = false;
                 JsonObject result = successResult();
@@ -255,8 +257,8 @@ public class GameManager implements Runnable {
 
     private JsonObject gameInfo() {
         JsonObject result = new JsonObject();
-        result.addProperty("guessesRemaining", tempList.getGuesses(username));
-        result.addProperty("solved", tempList.hasGuessed(username));
+        result.addProperty("guessesRemaining", accountList.getGuesses(username));
+        result.addProperty("solved", accountList.hasGuessed(username));
         return result;
     }
 

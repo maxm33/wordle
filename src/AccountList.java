@@ -38,6 +38,91 @@ public class AccountList extends ArrayList<Account> {
         return null;
     }
 
+    public synchronized boolean login(String username, int guessLimit, String word) {
+        Account account = getAccount(username);
+        if (account == null || account.isLogged)
+            return false;
+        if (account.word == null) {
+            if (word == null)
+                return false;
+            account.word = word;
+            account.guesses = guessLimit;
+        }
+        account.isLogged = true;
+        return true;
+    }
+
+    public synchronized boolean logout(String username) {
+        Account account = getAccount(username);
+        if (account == null || !account.isLogged)
+            return false;
+        account.isLogged = false;
+        return true;
+    }
+
+    public synchronized String getWord(String username) {
+        Account account = getAccount(username);
+        return account == null ? null : account.word;
+    }
+
+    public synchronized int getGuesses(String username) {
+        Account account = getAccount(username);
+        return account == null ? -1 : account.guesses;
+    }
+
+    public synchronized boolean startNewGame(String username, int guessLimit, String word) {
+        Account account = getAccount(username);
+        if (account == null || !account.isLogged)
+            return false;
+        account.word = word;
+        account.guesses = guessLimit;
+        account.isGuessed = false;
+        account.winPending = false;
+        account.resultRecorded = false;
+        return true;
+    }
+
+    public synchronized boolean recordGuess(String username) {
+        Account account = getAccount(username);
+        if (account == null || account.guesses <= 0 || account.isGuessed
+                || account.winPending || account.resultRecorded)
+            return false;
+        account.guesses--;
+        return true;
+    }
+
+    public synchronized boolean markWinPending(String username) {
+        Account account = getAccount(username);
+        if (account == null || account.winPending || account.isGuessed || account.resultRecorded)
+            return false;
+        account.winPending = true;
+        return true;
+    }
+
+    public synchronized boolean hasGuessed(String username) {
+        Account account = getAccount(username);
+        return account != null && account.isGuessed;
+    }
+
+    public synchronized boolean onWinning(String username) {
+        Account account = getAccount(username);
+        if (account == null || !account.winPending || account.resultRecorded)
+            return false;
+        account.winPending = false;
+        account.isGuessed = true;
+        account.resultRecorded = true;
+        return true;
+    }
+
+    public synchronized boolean recordLoss(String username) {
+        Account account = getAccount(username);
+        if (account == null || account.guesses != 0 || account.isGuessed
+                || account.winPending || account.resultRecorded)
+            return false;
+        account.resultRecorded = true;
+        return true;
+    }
+
     public synchronized void onWinning(String username, int tries) {
         int index = getIndex(username);
         if (index != -1) {
@@ -67,16 +152,27 @@ public class AccountList extends ArrayList<Account> {
     }
 
     public synchronized void print() {
+        print(false);
+    }
+
+    public synchronized void print(boolean showWords) {
         System.out.println("*****************************************");
-        for (Account x : this)
+        for (Account x : this) {
+            String word = showWords ? " - word: " + (x.word == null ? "(none)" : x.word) : "";
             System.out.printf(
-                    "username: %s - matches: %s - wins: %s - curWS: %s - maxWS: %s - avgtries: %s\n",
+                    "username: %s - isLogged: %s - isGuessed: %s - guesses: %s"
+                            + " - matches: %s - wins: %s - curWS: %s - maxWS: %s - avgtries: %s%s\n",
                     x.username,
+                    x.isLogged,
+                    x.isGuessed,
+                    x.guesses,
                     x.numberOfMatches,
                     x.numberOfWins,
                     x.currentWinStreak,
                     x.maxWinStreak,
-                    x.averageTries);
+                    x.averageTries,
+                    word);
+        }
         System.out.println("*****************************************");
     }
 }

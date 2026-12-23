@@ -213,12 +213,13 @@ final class GameProtocol {
                         || !isString(error.get("message"))) {
                     throw new IOException("Invalid JSON-RPC error response.");
                 }
+                int errorCode;
                 try {
-                    error.get("code").getAsBigDecimal().intValueExact();
+                    errorCode = error.get("code").getAsBigDecimal().intValueExact();
                 } catch (NumberFormatException | ArithmeticException exception) {
                     throw new IOException("Invalid JSON-RPC error response.", exception);
                 }
-                throw new IOException(error.get("message").getAsString());
+                throw new RpcException(errorCode, error.get("message").getAsString(), responseId);
             }
             if (!response.get("result").isJsonObject()) {
                 throw new IOException("Invalid JSON-RPC result.");

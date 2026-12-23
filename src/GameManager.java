@@ -128,6 +128,11 @@ public class GameManager implements Runnable {
         switch (request.method) {
             case "ping":
                 return successResult();
+            case "clientId": {
+                JsonObject result = successResult();
+                result.addProperty("clientId", clientId);
+                return result;
+            }
             case "register": {
                 String name = GameProtocol.requireString(request.params, "username");
                 String password = GameProtocol.requireString(request.params, "password");

@@ -100,15 +100,16 @@ public class WordleFrame extends JFrame {
     private volatile boolean closing;
 
     public WordleFrame() {
-        super("Wordle");
+        super("Wordle - by maxm33");
         usernameField.setFont(CLEAR_SANS_REGULAR.deriveFont(16f));
         passwordField.setFont(CLEAR_SANS_REGULAR.deriveFont(16f));
         authStatus.setFont(CLEAR_SANS_REGULAR.deriveFont(14f));
         gameStatus.setFont(CLEAR_SANS_REGULAR.deriveFont(15f));
         gameStatus.setForeground(GRAY);
         setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
-        setMinimumSize(new Dimension(420, 650));
-        setSize(460, 740);
+        setResizable(false);
+        setMinimumSize(new Dimension(420, 670));
+        setSize(420, 670);
         setLocationRelativeTo(null);
         getContentPane().setBackground(Color.WHITE);
 
@@ -126,8 +127,10 @@ public class WordleFrame extends JFrame {
         request(() -> {
             loadConfiguration();
             openConnection();
-            return null;
-        }, ignored -> {
+            return GameProtocol.requireString(
+                    protocol.call("clientId", GameProtocol.params()), "clientId");
+        }, clientId -> {
+            setTitle("Wordle [" + clientId + "] - by maxm33");
             connected = true;
             startConnectionMonitor();
             authStatus.setText("Log in or register to play.");

@@ -146,6 +146,9 @@ public final class WordleBehaviorTest {
                 clientSocket.setSoTimeout(5000);
                 TestRpcClient protocol = new TestRpcClient(clientSocket);
                 assertJsonRpcEnvelopeErrors(protocol);
+                assertEquals("game-client",
+                        protocol.call("clientId", new JsonObject()).get("clientId").getAsString(),
+                        "client ID before login");
                 assertEquals(true, protocol.call("ping", new JsonObject()).get("success").getAsBoolean(),
                         "ping before login");
 

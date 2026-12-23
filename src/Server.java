@@ -8,49 +8,63 @@ import java.io.InputStreamReader;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.security.SecureRandom;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.util.ArrayList;
 import java.util.Properties;
-import java.util.concurrent.ExecutorService;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
-import com.google.gson.Gson;
-import com.google.gson.stream.JsonReader;
-
-class BooleanFlag {
-  public boolean flag = true;
-}
 
 public class Server {
+  private static final String CLIENT_ID_CHARACTERS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  private static final SecureRandom CLIENT_ID_RANDOM = new SecureRandom();
   public static BufferedReader stdin = new BufferedReader(new InputStreamReader(System.in));
-  public static volatile String word;
 
-  // method to generate a new random word
-  private static void generateWord(String dictionary) throws IOException {
-    int numlines;
+  static String generateClientId() {
+    char[] id = new char[6];
+    for (int index = 0; index < id.length; index++)
+      id[index] = CLIENT_ID_CHARACTERS.charAt(CLIENT_ID_RANDOM.nextInt(CLIENT_ID_CHARACTERS.length()));
+    return new String(id);
+  }
+
+  static String createClientId(Set<String> activeClientIds) {
+    String id;
+    do {
+      id = generateClientId();
+    } while (!activeClientIds.add(id));
+    return id;
+  }
+
+  static String generateWord(String dictionary) throws IOException {
+    long lineCount;
     try (Stream<String> counting_lines = Files.lines(Paths.get(dictionary))) {
-      numlines = (int) counting_lines.count();
+      lineCount = counting_lines.count();
     }
-    int selectedLine = (int) (Math.random() * (numlines + 1));
+    if (lineCount == 0)
+      throw new IOException("The game word list is empty.");
+    long selectedLine = ThreadLocalRandom.current().nextLong(lineCount);
     try (Stream<String> selecting_lines = Files.lines(Paths.get(dictionary))) {
-      word = selecting_lines.skip(selectedLine).findFirst().get();
+      return selecting_lines.skip(selectedLine)
+          .findFirst()
+          .orElseThrow(() -> new IOException("Could not choose a game word."));
     }
-    System.out.println("#DEV Solution: " + word); ////////////////////// testing
   }
 
   public static void main(String[] args) throws Exception {
     // loading properties
-    FileReader config = new FileReader("files/.config");
     Properties prop = new Properties();
-    prop.load(config);
+    try (FileReader config = new FileReader("files/.config")) {
+      prop.load(config);
+    }
     // setup server params
     int port = Integer.parseInt(prop.getProperty("port"));
     int timeoutAccept = Integer.parseInt(prop.getProperty("accept_timeout"));
-    int timeoutWord = Integer.parseInt(prop.getProperty("word_timeout")); // a new word is generated every 5 minutes
-    int guessLimit = Integer.parseInt(prop.getProperty("guessLimit"));
-    String dictionary = prop.getProperty("dictionary");
 
     ExecutorService threadpool;
     try (ServerSocket server = new ServerSocket(port) // request/response connection
@@ -58,50 +72,48 @@ public class Server {
       server.setSoTimeout(timeoutAccept); // timeout accept()
       threadpool = Executors.newCachedThreadPool();
       TemporaryList tempList = new TemporaryList();
-      AccountList accountList = new AccountList();
+      AccountList accountList;
 
       // restore all accounts data, if any
       File file = new File("files/database.json");
-      if (!file.createNewFile()) {
-        JsonReader reader = new JsonReader(new FileReader(file));
-        reader.beginArray();
-        while (reader.hasNext()) {
-          Account account = new Gson().fromJson(reader, Account.class);
-          accountList.add(account);
-        }
-        reader.endArray();
-        reader.close();
-      }
-
-      generateWord(dictionary); // first word is generated
-      long whenWordIsGenerated = System.currentTimeMillis();
+      accountList = AccountStore.load(file);
 
       // starting the user input reader
-      BooleanFlag guard = new BooleanFlag();
+      AtomicBoolean guard = new AtomicBoolean(true);
       InputReader inputReader = new InputReader(accountList, tempList, guard);
       inputReader.start();
 
       // to manage the connection with threads in pool
-      ArrayList<Socket> socketList = new ArrayList<>();
+      Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
+      Set<String> activeClientIds = ConcurrentHashMap.newKeySet();
       System.out.println("Server is running...");
-      while (guard.flag) {
+      while (guard.get()) {
         try {
           Socket socket = server.accept(); // waiting new players to connect
-          socketList.add(socket);
-          threadpool.execute(new GameManager(socket, prop, tempList, accountList));
-          System.out.println("Client connected!");
+          String clientId = createClientId(activeClientIds);
+          activeSockets.add(socket);
+          threadpool.execute(() -> {
+            try (Socket client = socket) {
+            new GameManager(client, clientId, prop, tempList, accountList).run();
+            } catch (IOException exception) {
+            System.err.println("Could not close client " + clientId + ": " + exception.getMessage());
+            } finally {
+              activeSockets.remove(socket);
+              activeClientIds.remove(clientId);
+            }
+          });
+          System.out.println("Client " + clientId + " connected!");
         } catch (SocketTimeoutException so) {
-        } finally {
-          if (System.currentTimeMillis() - whenWordIsGenerated > timeoutWord) { // every 5 mins
-            generateWord(dictionary);
-            tempList.reset(guessLimit);
-            whenWordIsGenerated = System.currentTimeMillis();
-          }
         }
       }
       stdin.close();
-      for (Socket x : socketList)
-        x.close();
+      for (Socket socket : activeSockets) {
+        try {
+          socket.close();
+        } catch (IOException exception) {
+          System.err.println("Could not close active client socket: " + exception.getMessage());
+        }
+      }
     }
 
     threadpool.shutdown();

@@ -1,20 +1,18 @@
 package src;
 
 import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.File;
-import java.io.FileWriter;
 import java.io.IOException;
-import com.google.gson.GsonBuilder;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class InputReader extends Thread {
     private final File file = new File("files/database.json");
     private final BufferedReader stdin = Server.stdin;
     private final AccountList alist;
     private final TemporaryList tlist;
-    private final BooleanFlag guard;
+    private final AtomicBoolean guard;
 
-    public InputReader(AccountList alist, TemporaryList tlist, BooleanFlag guard) {
+    public InputReader(AccountList alist, TemporaryList tlist, AtomicBoolean guard) {
         this.alist = alist;
         this.tlist = tlist;
         this.guard = guard;
@@ -32,12 +30,12 @@ public class InputReader extends Thread {
                 switch (message) {
                     case "savestate" -> {
                         System.out.println("Saving server state...");
-                        String json = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
-                                .toJson(alist);
-                        try (BufferedWriter printerJSON = new BufferedWriter(new FileWriter(file))) {
-                            printerJSON.write(json);
+                        try {
+                            AccountStore.save(file.toPath(), alist);
+                            System.out.println("Done.");
+                        } catch (IOException exception) {
+                            System.err.println("Could not save server state: " + exception.getMessage());
                         }
-                        System.out.println("Done.");
                     }
 
                     case "shutdown" -> {
@@ -50,7 +48,7 @@ public class InputReader extends Thread {
                         if (message.contentEquals("y")) {
                             try (stdin) {
                                 System.out.println("Shutting down server...");
-                                guard.flag = false;
+                                guard.set(false);
                             }
                         } else
                             System.out.println("Aborted.");
@@ -62,7 +60,9 @@ public class InputReader extends Thread {
                     default -> System.err.println("ERROR - Invalid action.");
                 }
             }
-        } catch (IOException e) {
+        } catch (IOException exception) {
+            System.err.println("Server console input failed: " + exception.getMessage());
         }
     }
+
 }

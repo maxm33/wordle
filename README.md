@@ -1,36 +1,15 @@
 # Wordle
 
-This was the final assignment for Laboratory 3 course.
+A desktop Wordle game: guess the five-letter word in six tries. Green letters are in the right
+place, yellow letters are in the word but in another place, and gray letters are not in the word.
+Each player has a private game.
 
-<br>
+## Play
 
-> [!IMPORTANT]
-> Please read &ensp;_Project_description.pdf_&ensp; to learn about the assignment.
-
-<br>
-
-## Usage
-
-- Compile
-
-```
-javac -cp ./lib/gson-2.10.1.jar ./src/*.java
-```
-
-- Run the server
-
-```
-java -cp ./lib/gson-2.10.1.jar:. src.Server
-```
-
-- Open another (or multiple) shell(s) and run the client(s)
-
-```
-java src.Client
-```
-
-<br>
-
-## Example
-
-![Alt text](blob/test_example.png)
+1. Install Java 14 or later.
+2. From the project folder, run `build-jars.bat`.
+3. To start the server, run `run-server.bat`.
+4. In another window, run `run-client.bat`.
+5. Register or log in, type a five-letter guess using your keyboard, and press Enter.
+6. Use the refresh icon to start a new personal game. The other icons open game information,
+   statistics, shared results, share your win, and log out.

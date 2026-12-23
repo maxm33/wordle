@@ -3,190 +3,266 @@ package src;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.io.Reader;
 import java.net.DatagramPacket;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.MulticastSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.Properties;
 
+import com.google.gson.JsonObject;
+
 public class GameManager implements Runnable {
+    private static final int MAX_REQUEST_LENGTH = 4096;
     private final BufferedReader fromClient;
     private final PrintWriter toClient;
-
-    private final AccountList accountList; // account list shared between threads
-    private final TemporaryList tempList; // temporary data list shared between threads
+    private final AccountList accountList;
+    private final TemporaryList tempList;
     private final Properties prop;
+    private final String clientId;
 
-    private String username; // the logged user's username
-    private boolean isLogged = false;
+    private String username;
+    private boolean isLogged;
 
-    public GameManager(Socket socket, Properties properties, TemporaryList tempList,
-            AccountList accountList)
-            throws IOException {
+    public GameManager(Socket socket, String clientId, Properties properties, TemporaryList tempList,
+            AccountList accountList) throws IOException {
         this.prop = properties;
         this.tempList = tempList;
         this.accountList = accountList;
-        fromClient = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-        toClient = new PrintWriter(socket.getOutputStream(), true);
+        this.clientId = clientId;
+        fromClient = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+        toClient = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
     }
 
-    private synchronized boolean register(String username, String password) {
-        if (accountList.getAccount(username) != null) {
-            toClient.println("ERROR - this username is registered already. Please login.");
-            return false;
-        } else {
-            accountList.add(new Account(username, password));
-            toClient.println("OK - user successfully registered! Please login.");
-            return true;
+    static String readRequest(Reader reader) throws IOException {
+        StringBuilder request = new StringBuilder();
+        int character;
+        while ((character = reader.read()) != -1) {
+            if (character == '\n')
+                return request.toString();
+            if (character == '\r')
+                continue;
+            if (request.length() == MAX_REQUEST_LENGTH)
+                throw new IOException("Client request exceeds the maximum length.");
+            request.append((char) character);
+        }
+        return request.length() == 0 ? null : request.toString();
+    }
+
+    private GameProtocol.Request readRpcRequest() throws IOException {
+        String line = readRequest(fromClient);
+        if (line == null)
+            throw new IOException();
+        try {
+            return GameProtocol.parseRequest(line);
+        } catch (GameProtocol.RpcException exception) {
+            GameProtocol.writeError(toClient, exception.id, exception.code, exception.getMessage());
+            return null;
         }
     }
 
-    private synchronized boolean login(String username, String password, int guessLimit) throws IOException {
-        if (accountList.isRegistered(username, password)) {
-            int index = tempList.getIndex(username);
-            if (index != -1) {
-                TemporaryData x = tempList.get(index);
-                if (x.isLogged) {
-                    toClient.println("ERROR - user is already logged. Retry.");
-                    return false;
-                }
-                x.isLogged = true;
-                this.username = username;
-                this.isLogged = true;
-                toClient.println("OK - login successful!");
-                return true;
-            }
-            tempList.add(new TemporaryData(username, guessLimit));
-            this.username = username;
-            this.isLogged = true;
-            toClient.println("OK - login successful!");
-            return true;
-        } else {
-            toClient.println("ERROR - invalid username/password. Retry.");
-            return false;
-        }
-    }
-
-    private synchronized boolean logout() throws IOException {
-        int index = tempList.getIndex(this.username);
-        if (index != -1) {
-            TemporaryData x = tempList.get(index);
-            x.isLogged = false;
-            this.isLogged = false;
-            toClient.println("OK - logout successful. Bye!");
-            return true;
-        } else {
-            toClient.println("ERROR - user is not logged in.");
-            return false;
-        }
-    }
-
-    @SuppressWarnings("deprecation")
     @Override
     public void run() {
-        String message;
-        int guessLimit = Integer.parseInt(this.prop.getProperty("guessLimit"));
-        // managing requests in authentication process
+        int guessLimit = Integer.parseInt(prop.getProperty("guessLimit"));
         try {
-            while (!this.isLogged) {
-                message = fromClient.readLine();
-                if (message == null)
-                    throw new IOException();
-
-                String[] data = message.split(",");
-                switch (data[0]) {
-                    case "register" -> register(data[1], data[2]);
-                    case "login" -> {
-                        if (login(data[1], data[2], guessLimit)) {
-                            toClient.println(true);
-                            this.isLogged = true;
-                        } else
-                            toClient.println(false);
-                    }
-                    case "exit" -> {
-                        System.out.println("Client disconnected.");
+            while (true) {
+                while (!isLogged) {
+                    GameProtocol.Request request = readRpcRequest();
+                    if (request == null)
+                        continue;
+                    if ("exit".equals(request.method)) {
+                        GameProtocol.writeResult(toClient, request.id, successResult());
                         return;
                     }
-                    default -> toClient.println("Invalid command.");
+                    try {
+                        JsonObject result = dispatchAuthentication(request, guessLimit);
+                        GameProtocol.writeResult(toClient, request.id, result);
+                    } catch (GameProtocol.RpcException exception) {
+                        GameProtocol.writeError(toClient, request.id, exception.code, exception.getMessage());
+                    } catch (IOException exception) {
+                        GameProtocol.writeError(toClient, request.id, -32000, exception.getMessage());
+                    }
                 }
-            }
 
-            // setup multicast settings
-            int portMulticast = Integer.parseInt(prop.getProperty("port_multicast"));
-            int TTL = Integer.parseInt(prop.getProperty("time_to_live"));
-            String addressMulticast = prop.getProperty("address_multicast");
+                int portMulticast = Integer.parseInt(prop.getProperty("port_multicast"));
+                int ttl = Integer.parseInt(prop.getProperty("time_to_live"));
+                InetAddress multicastAddress = InetAddress.getByName(prop.getProperty("address_multicast"));
+                try (MulticastSocket multicastSocket = new MulticastSocket(portMulticast)) {
+                    multicastSocket.setTimeToLive(ttl);
+                    multicastSocket.joinGroup(new InetSocketAddress(multicastAddress, portMulticast), null);
 
-            // entering multicast group
-            InetAddress multiAddr = InetAddress.getByName(addressMulticast);
-            try (MulticastSocket multiSocket = new MulticastSocket(portMulticast)) {
-                multiSocket.setTimeToLive(TTL);
-                multiSocket.joinGroup(multiAddr);
-
-                // mananging requests in game process
-                while (this.isLogged) {
-                    message = fromClient.readLine();
-                    if (message == null)
-                        throw new IOException();
-
-                    String[] data = message.split(",");
-                    switch (data[0]) {
-                        case "guess" -> {
-                            tempList.decrementGuesses(this.username);
-                            String word = Server.word, hint = new String();
-                            for (int i = 0; i < word.length(); i++) {
-                                if (word.charAt(i) == data[1].charAt(i))
-                                    hint = hint + "+  ";
-                                else if (word.indexOf(data[1].charAt(i)) != -1)
-                                    hint = hint + "?  ";
-                                else
-                                    hint = hint + "X  ";
-                            }
-                            toClient.println(hint);
-                            if (word.contentEquals(data[1]))
-                                toClient.println(true);
-                            else
-                                toClient.println(false);
-                        }
-                        case "won" -> {
-                            accountList.onWinning(this.username, Integer.parseInt(data[1]));
-                            tempList.onWinning(this.username);
-                        }
-                        case "lost" -> {
-                            accountList.onLosing(this.username, guessLimit);
-                            tempList.onLosing(this.username);
-                        }
-                        case "info" -> toClient
-                                .println(tempList.getGuesses(this.username) + "," + tempList.hasGuessed(this.username));
-                        case "stats" -> {
-                            Account x = accountList.getAccount(this.username);
-                            toClient.println(x.username + "," + x.numberOfMatches + "," + x.numberOfWins + ","
-                                    + x.currentWinStreak + "," + x.maxWinStreak + "," + x.averageTries);
-                        }
-                        case "share" -> {
-                            String notification = data[1] + " has guessed the word '" + data[2] + "' with " + data[3]
-                                    + " attempts.";
-                            DatagramPacket dp = new DatagramPacket(notification.getBytes(), notification.length(),
-                                    multiAddr, portMulticast);
-                            multiSocket.send(dp);
-                        }
-                        case "logout" -> {
-                            if (logout())
-                                toClient.println(true);
-                            else
-                                toClient.println(false);
+                    while (isLogged) {
+                        GameProtocol.Request request = readRpcRequest();
+                        if (request == null)
+                            continue;
+                        try {
+                            JsonObject result = dispatchGame(request, guessLimit, multicastSocket,
+                                    multicastAddress, portMulticast);
+                            GameProtocol.writeResult(toClient, request.id, result);
+                        } catch (GameProtocol.RpcException exception) {
+                            GameProtocol.writeError(toClient, request.id, exception.code, exception.getMessage());
+                        } catch (IOException exception) {
+                            GameProtocol.writeError(toClient, request.id, -32000, exception.getMessage());
                         }
                     }
                 }
             }
-        } catch (IOException e) {
-            System.err.println("Client disconnected.");
-            if (this.isLogged) {
-                try {
-                    logout();
-                } catch (IOException e1) {
-                }
+        } catch (IOException exception) {
+            if (exception.getMessage() == null)
+                System.out.println("Client " + clientId + " disconnected.");
+            else
+                System.err.println("Client " + clientId + " request failed: " + exception.getMessage());
+        } finally {
+            if (isLogged) {
+                tempList.logout(username);
+                isLogged = false;
             }
         }
+    }
+
+    private JsonObject dispatchAuthentication(GameProtocol.Request request, int guessLimit)
+            throws IOException, GameProtocol.RpcException {
+        switch (request.method) {
+            case "register": {
+                String name = GameProtocol.requireString(request.params, "username");
+                String password = GameProtocol.requireString(request.params, "password");
+                JsonObject result = new JsonObject();
+                if (name.isBlank() || password.isBlank()) {
+                    result.addProperty("success", false);
+                    result.addProperty("message", "Enter a username and password.");
+                    return result;
+                }
+                boolean registered = accountList.addIfAbsent(new Account(name, password));
+                result.addProperty("success", registered);
+                result.addProperty("message", registered
+                        ? "Account created. Log in to play."
+                        : "Username is already taken.");
+                return result;
+            }
+            case "login": {
+                String name = GameProtocol.requireString(request.params, "username");
+                String password = GameProtocol.requireString(request.params, "password");
+                JsonObject result = new JsonObject();
+                if (!accountList.isRegistered(name, password)) {
+                    result.addProperty("success", false);
+                    result.addProperty("message", "Incorrect username or password.");
+                    return result;
+                }
+                String word = tempList.getIndex(name) == -1
+                        ? Server.generateWord(prop.getProperty("dictionary"))
+                        : null;
+                if (!tempList.login(name, guessLimit, word)) {
+                    result.addProperty("success", false);
+                    result.addProperty("message", "This account is already logged in.");
+                    return result;
+                }
+                username = name;
+                isLogged = true;
+                result.addProperty("success", true);
+                result.addProperty("message", "Signed in.");
+                return result;
+            }
+            default:
+                throw new GameProtocol.RpcException(-32601, "Log in first.");
+        }
+    }
+
+    private JsonObject dispatchGame(GameProtocol.Request request, int guessLimit,
+            MulticastSocket multicastSocket, InetAddress multicastAddress, int portMulticast)
+            throws IOException, GameProtocol.RpcException {
+        switch (request.method) {
+            case "guess": {
+                String guess = GameProtocol.requireString(request.params, "word");
+                String word = tempList.getWord(username);
+                if (word == null)
+                    throw new GameProtocol.RpcException(-32000, "No active game. Start a new game.");
+                if (guess.length() != word.length() || !guess.matches("[a-zA-Z]+"))
+                    throw new GameProtocol.RpcException(-32000, "Guess must contain five letters (A-Z).");
+                if (!tempList.recordGuess(username))
+                    throw new GameProtocol.RpcException(-32000, "No guesses remain. Start a new game.");
+                guess = guess.toLowerCase(Locale.ROOT);
+                String feedback = WordleScorer.feedback(word, guess);
+                boolean won = word.equals(guess);
+                if (won && !tempList.markWinPending(username))
+                    throw new GameProtocol.RpcException(-32000, "Could not save the winning guess.");
+                int guessesRemaining = tempList.getGuesses(username);
+                if (won) {
+                    int tries = guessLimit - guessesRemaining;
+                    if (!tempList.onWinning(username))
+                        throw new GameProtocol.RpcException(-32000, "Could not record the win.");
+                    accountList.onWinning(username, tries);
+                } else if (guessesRemaining == 0) {
+                    if (!tempList.onLosing(username))
+                        throw new GameProtocol.RpcException(-32000, "Could not record the loss.");
+                    accountList.onLosing(username);
+                }
+                JsonObject result = new JsonObject();
+                result.addProperty("feedback", feedback);
+                result.addProperty("won", won);
+                result.addProperty("guessesRemaining", guessesRemaining);
+                return result;
+            }
+            case "info":
+                return gameInfo();
+            case "refresh": {
+                String word = Server.generateWord(prop.getProperty("dictionary"));
+                if (!tempList.startNewGame(username, guessLimit, word))
+                    throw new GameProtocol.RpcException(-32000, "Could not start a new game.");
+                return gameInfo();
+            }
+            case "stats": {
+                Account account = accountList.getAccount(username);
+                if (account == null)
+                    throw new GameProtocol.RpcException(-32000, "Could not load statistics.");
+                JsonObject result = new JsonObject();
+                result.addProperty("username", account.username);
+                result.addProperty("matches", account.numberOfMatches);
+                result.addProperty("wins", account.numberOfWins);
+                result.addProperty("currentWinStreak", account.currentWinStreak);
+                result.addProperty("maxWinStreak", account.maxWinStreak);
+                result.addProperty("averageTries", account.averageTries);
+                return result;
+            }
+            case "share": {
+                if (!tempList.hasGuessed(username))
+                    throw new GameProtocol.RpcException(-32000, "You can share only after a win.");
+                int attempts = guessLimit - tempList.getGuesses(username);
+                String notification = username + " solved '" + tempList.getWord(username)
+                        + "' in " + attempts + " guesses.";
+                byte[] payload = notification.getBytes(StandardCharsets.UTF_8);
+                DatagramPacket packet = new DatagramPacket(payload, payload.length, multicastAddress,
+                        portMulticast);
+                multicastSocket.send(packet);
+                return successResult();
+            }
+            case "logout": {
+                if (!tempList.logout(username))
+                    throw new GameProtocol.RpcException(-32000, "You are not logged in.");
+                isLogged = false;
+                JsonObject result = successResult();
+                result.addProperty("message", "Logged out.");
+                return result;
+            }
+            default:
+                throw new GameProtocol.RpcException(-32601, "Unknown request.");
+        }
+    }
+
+    private JsonObject gameInfo() {
+        JsonObject result = new JsonObject();
+        result.addProperty("guessesRemaining", tempList.getGuesses(username));
+        result.addProperty("solved", tempList.hasGuessed(username));
+        return result;
+    }
+
+    private static JsonObject successResult() {
+        JsonObject result = new JsonObject();
+        result.addProperty("success", true);
+        return result;
     }
 }
